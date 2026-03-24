@@ -1,0 +1,1771 @@
+import telebot
+from telebot import types
+import time
+import threading
+import random
+import json
+import os
+import string
+import traceback
+from datetime import datetime, timedelta
+
+# ============================================
+# КОНФІГУРАЦІЯ
+# ============================================
+TOKEN = '8531182873:AAGpc9qmVtzvYk30mAP3xcS01NMf-q0xncw'
+ADMIN_ID = 8432019328 
+MY_TAG = "@kokushibo000001"
+DATA_FILE = 'users_data.json'
+REFERRAL_FILE = 'referral_codes.json'
+
+# Налаштування торгівлі
+TRADING_SESSION_HOURS = 2          # Сесія 2 години (НЕ ЗМІНЮЄТЬСЯ)
+TARGET_DAILY_PROFIT_MIN = 1.8      # Мін % за день
+TARGET_DAILY_PROFIT_MAX = 2.2      # Макс % за день
+WIN_RATE = 0.70                    # 70% успішних
+MIN_TRADES_PER_SESSION = 8         # Мін угод
+MAX_TRADES_PER_SESSION = 15        # Макс угод
+REFERRAL_BONUS = 50.0              # Бонус
+
+# СИСТЕМА ЛІМІТІВ (АВТООНОВЛЕННЯ КОЖНІ 24Г)
+DEFAULT_DAILY_LIMIT = 2.0          # 2% ліміт на день
+DEFAULT_COOLDOWN_HOURS = 24        # 24 години автооновлення
+
+# ============================================
+# ІНІЦІАЛІЗАЦІЯ
+# ============================================
+bot = telebot.TeleBot(TOKEN, parse_mode='HTML')
+users = {}
+referral_codes = {}
+admin_states = {}
+active_threads = {}
+
+# ============================================
+# РОБОТА З ДАНИМИ
+# ============================================
+def load_data():
+    global users, referral_codes
+    try:
+        if os.path.exists(DATA_FILE):
+            with open(DATA_FILE, 'r', encoding='utf-8') as f:
+                users = json.load(f)
+            users = {int(k): v for k, v in users.items()}
+        
+        if os.path.exists(REFERRAL_FILE):
+            with open(REFERRAL_FILE, 'r', encoding='utf-8') as f:
+                referral_codes = json.load(f)
+    except Exception as e:
+        print(f"❌ Помилка завантаження: {e}")
+        users = {}
+        referral_codes = {}
+
+def save_data():
+    temp_file = DATA_FILE + '.tmp'
+    try:
+        with open(temp_file, 'w', encoding='utf-8') as f:
+            json.dump(users, f, ensure_ascii=False, indent=2)
+        if os.path.exists(temp_file):
+            os.replace(temp_file, DATA_FILE)
+        
+        with open(REFERRAL_FILE, 'w', encoding='utf-8') as f:
+            json.dump(referral_codes, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"❌ Помилка збереження: {e}")
+        if os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
+            except:
+                pass
+
+def generate_referral_code():
+    while True:
+        code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+        if code not in referral_codes:
+            return code
+
+def get_data(uid):
+    if uid not in users:
+        ref_code = generate_referral_code()
+        users[uid] = {
+            "total": 0.0,
+            "active": False,
+            "profit_p": 0.0,
+            "wait": None,
+            "p_dep": 0,
+            "p_with": 0.0,
+            "wallet": "",
+            "limit": DEFAULT_DAILY_LIMIT,
+            "cooldown_hours": DEFAULT_COOLDOWN_HOURS,
+            "blocked": False,
+            "username": "",
+            "created_at": datetime.now().isoformat(),
+            "total_profit": 0.0,
+            "trades_count": 0,
+            "total_deposited": 0.0,
+            "total_withdrawn": 0.0,
+            "deposits_count": 0,
+            "withdrawals_count": 0,
+            "notes": "",
+            "referral_code": ref_code,
+            "referred_by": None,
+            "referral_bonus": 0.0,
+            "referral_bonus_unlocked": False,
+            "referrals": [],
+            "last_session_end": None,
+            "limit_reset_time": datetime.now().isoformat(),
+            "sessions_history": [],
+            "action_log": []
+        }
+        referral_codes[ref_code] = uid
+        save_data()
+    else:
+        # Міграція
+        updated = False
+        defaults = {
+            "referral_code": generate_referral_code,
+            "referred_by": lambda: None,
+            "referral_bonus": lambda: 0.0,
+            "referral_bonus_unlocked": lambda: False,
+            "referrals": lambda: [],
+            "last_session_end": lambda: None,
+            "notes": lambda: "",
+            "created_at": lambda: datetime.now().isoformat(),
+            "limit_reset_time": lambda: datetime.now().isoformat(),
+            "limit": lambda: DEFAULT_DAILY_LIMIT,
+            "cooldown_hours": lambda: DEFAULT_COOLDOWN_HOURS,
+            "sessions_history": lambda: [],
+            "action_log": lambda: []
+        }
+        
+        for field, default_func in defaults.items():
+            if field not in users[uid]:
+                users[uid][field] = default_func()
+                if field == "referral_code":
+                    referral_codes[users[uid][field]] = uid
+                updated = True
+        
+        if updated:
+            save_data()
+    
+    return users[uid]
+
+def safe_send(chat_id, text, **kwargs):
+    for attempt in range(3):
+        try:
+            return bot.send_message(chat_id, text, **kwargs)
+        except Exception as e:
+            if attempt < 2:
+                time.sleep(1)
+            else:
+                print(f"❌ [MSG] {chat_id}: {e}")
+                return None
+
+def log_action(uid, action):
+    try:
+        ts = datetime.now().strftime("%H:%M:%S")
+        print(f"[{ts}] 📊 {uid}: {action}")
+    except:
+        pass
+
+def log_user_action(uid, action_type, details="", admin_id=None):
+    """Логування дій користувача"""
+    try:
+        d = get_data(uid)
+        
+        if "action_log" not in d:
+            d["action_log"] = []
+        
+        log_entry = {
+            "time": datetime.now().isoformat(),
+            "type": action_type,
+            "details": details,
+            "admin_id": admin_id
+        }
+        
+        d["action_log"].append(log_entry)
+        
+        # Зберігаємо тільки останні 100 записів
+        if len(d["action_log"]) > 100:
+            d["action_log"] = d["action_log"][-100:]
+        
+        save_data()
+    except Exception as e:
+        print(f"❌ log_user_action: {e}")
+
+# ============================================
+# РЕФЕРАЛЬНА СИСТЕМА
+# ============================================
+def apply_referral_code(uid, code):
+    code = code.strip().upper()
+    
+    if code not in referral_codes:
+        return False, "❌ Невірний код"
+    
+    referrer_id = referral_codes[code]
+    
+    if referrer_id == uid:
+        return False, "❌ Не можна свій код"
+    
+    d = get_data(uid)
+    if d["referred_by"]:
+        return False, "❌ Код вже використано"
+    
+    d["referred_by"] = referrer_id
+    d["referral_bonus"] = REFERRAL_BONUS
+    
+    referrer_data = get_data(referrer_id)
+    if uid not in referrer_data["referrals"]:
+        referrer_data["referrals"].append(uid)
+    
+    save_data()
+    
+    return True, f"✅ Код застосовано! Бонус {REFERRAL_BONUS:.0f}$ після депозиту"
+
+def unlock_referral_bonus(uid):
+    d = get_data(uid)
+    
+    if d["referred_by"] and not d["referral_bonus_unlocked"] and d["referral_bonus"] > 0:
+        d["referral_bonus_unlocked"] = True
+        d["total"] += d["referral_bonus"]
+        
+        msg = f"🎁 <b>БОНУС АКТИВОВАНО</b>\n\nРеферальний бонус: <code>+{d['referral_bonus']:.2f} USD</code>\nБаланс: <code>{d['total']:.2f} USD</code>"
+        safe_send(uid, msg)
+        
+        referrer_data = get_data(d["referred_by"])
+        safe_send(d["referred_by"], f"🎉 <b>ВАШ РЕФЕРАЛ АКТИВУВАВСЯ!</b>\n\nВсього: <code>{len(referrer_data['referrals'])}</code>")
+        
+        save_data()
+        return True
+    return False
+
+# ============================================
+# КЛАВІАТУРИ
+# ============================================
+def main_m(uid):
+    m = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    m.add("💳 Поповнити", "🚀 Запустити сесію")
+    m.add("📊 Статистика", "💰 Вивести кошти")
+    m.add("👥 Реферали", "ℹ️ Інформація")
+    m.add("🆘 Проблема")
+    if uid == ADMIN_ID:
+        m.add("👨‍💻 АДМІН-ПАНЕЛЬ")
+    return m
+
+def admin_main_menu():
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("👥 Користувачі", callback_data="adm_users_list"),
+        types.InlineKeyboardButton("📊 Статистика", callback_data="adm_global_stats")
+    )
+    kb.add(
+        types.InlineKeyboardButton("📨 Розсилка", callback_data="adm_broadcast"),
+        types.InlineKeyboardButton("💰 Топ баланс", callback_data="adm_top_balance")
+    )
+    kb.add(
+        types.InlineKeyboardButton("📈 Топ профіт", callback_data="adm_top_profit"),
+        types.InlineKeyboardButton("🔍 Пошук", callback_data="adm_search")
+    )
+    kb.add(
+        types.InlineKeyboardButton("⚡️ Активні", callback_data="adm_active"),
+        types.InlineKeyboardButton("🆕 Нові", callback_data="adm_new")
+    )
+    return kb
+
+def user_menu(uid):
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    d = get_data(uid)
+    
+    kb.add(
+        types.InlineKeyboardButton("➕ Баланс", callback_data=f"add_bal_{uid}"),
+        types.InlineKeyboardButton("➖ Баланс", callback_data=f"sub_bal_{uid}")
+    )
+    kb.add(
+        types.InlineKeyboardButton("📈 Ліміт +1%", callback_data=f"up_limit_{uid}"),
+        types.InlineKeyboardButton("🔢 Ліміт %", callback_data=f"set_lim_{uid}")
+    )
+    kb.add(
+        types.InlineKeyboardButton("⏰ Час +1г", callback_data=f"up_hours_{uid}"),
+        types.InlineKeyboardButton("🕐 Час год", callback_data=f"set_hours_{uid}")
+    )
+    
+    block_text = "🔓 Розблок" if d["blocked"] else "🔒 Блок"
+    kb.add(
+        types.InlineKeyboardButton("✉️ Написати", callback_data=f"msg_{uid}"),
+        types.InlineKeyboardButton(block_text, callback_data=f"block_{uid}")
+    )
+    
+    session_text = "⏹ Зупинити" if d.get("active", False) else "▶️ Запустити"
+    kb.add(
+        types.InlineKeyboardButton(session_text, callback_data=f"toggle_session_{uid}"),
+        types.InlineKeyboardButton("📊 Стата", callback_data=f"stats_{uid}")
+    )
+    
+    kb.add(
+        types.InlineKeyboardButton("📝 Нотатки", callback_data=f"notes_{uid}"),
+        types.InlineKeyboardButton("👥 Реферали", callback_data=f"refs_{uid}")
+    )
+    
+    kb.add(
+        types.InlineKeyboardButton("📜 Історія", callback_data=f"history_{uid}")
+    )
+    
+    kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm_users_list"))
+    return kb
+
+# ============================================
+# ГЕНЕРАТОР АЛЕРТІВ
+# ============================================
+TRADING_PAIRS = [
+    "ETH/USDT", "BTC/USDT", "BNB/USDT", "MATIC/USDT", "LINK/USDT",
+    "UNI/USDT", "AAVE/USDT", "AVAX/USDT", "DOT/USDT", "SOL/USDT"
+]
+
+STRATEGIES = [
+    "Copy Trading",
+    "ETH 2.0 Staking",
+    "BNB Vault",
+    "Uniswap V3 LP",
+    "Curve Pool"
+]
+
+def generate_trade_alert(is_win=True):
+    pair = random.choice(TRADING_PAIRS)
+    strategy = random.choice(STRATEGIES)
+    
+    if is_win:
+        emojis = ["🟢", "✅", "💚", "📈"]
+        status = "SUCCESS"
+        gas_used = random.randint(150000, 350000)
+    else:
+        emojis = ["⚠️", "🔴", "📉"]
+        status = "REVERTED"
+        gas_used = random.randint(50000, 150000)
+    
+    emoji = random.choice(emojis)
+    tx_hash = '0x' + ''.join(random.choices('0123456789abcdef', k=64))
+    block = random.randint(18500000, 18600000)
+    gas_price = random.uniform(15, 45)
+    
+    return {
+        "emoji": emoji,
+        "status": status,
+        "pair": pair,
+        "strategy": strategy,
+        "gas_used": gas_used,
+        "gas_price": gas_price,
+        "tx_hash": tx_hash,
+        "block": block
+    }
+
+# ============================================
+# ТОРГОВА СИСТЕМА З КУЛДАУНОМ
+# ============================================
+def realistic_trade_worker(chat_id, uid):
+    """2-годинна сесія з кулдаун-лімітом (5% за 16г)"""
+    print(f"🎯 [START] {uid}")
+    
+    try:
+        d = get_data(uid)
+        
+        # Перевірка кулдауну
+        try:
+            reset_time = datetime.fromisoformat(d.get("limit_reset_time", datetime.now().isoformat()))
+            now = datetime.now()
+            cooldown_hours = d.get("cooldown_hours", DEFAULT_COOLDOWN_HOURS)
+            
+            # Якщо пройшов час - скидаємо
+            if (now - reset_time).total_seconds() >= cooldown_hours * 3600:
+                d["profit_p"] = 0.0
+                d["limit_reset_time"] = now.isoformat()
+                log_user_action(uid, "limit_reset", f"Автоматичний скид після {cooldown_hours}г")
+                save_data()
+                print(f"🔄 [RESET] {uid} після {cooldown_hours}г")
+        except:
+            pass
+        
+        # Перевірка ліміту
+        if d["profit_p"] >= d["limit"]:
+            try:
+                reset_time = datetime.fromisoformat(d["limit_reset_time"])
+                time_left = (reset_time + timedelta(hours=d["cooldown_hours"])) - datetime.now()
+                hours_left = int(time_left.total_seconds() / 3600)
+                minutes_left = int((time_left.total_seconds() % 3600) / 60)
+                time_str = f"{hours_left}г {minutes_left}хв" if hours_left > 0 else f"{minutes_left}хв"
+            except:
+                time_str = f"{d['cooldown_hours']}г"
+            
+            safe_send(chat_id, f"⛔️ <b>ДЕННИЙ ЛІМІТ ДОСЯГНУТО</b>\n\nЛіміт: <code>{d['limit']:.1f}%</code> за <code>24 години</code>\n\n⏰ Автооновлення: <code>{time_str}</code>\n\n💡 Система автоматично оновить ліміт і ви зможете продовжити заробіток.\n\n{MY_TAG}")
+            d["active"] = False
+            save_data()
+            return
+        
+        # Розрахунок сесії
+        target_profit = random.uniform(TARGET_DAILY_PROFIT_MIN, min(TARGET_DAILY_PROFIT_MAX, d["limit"]))
+        remaining = d["limit"] - d["profit_p"]
+        target_profit = min(target_profit, remaining)
+        
+        num_trades = random.randint(MIN_TRADES_PER_SESSION, MAX_TRADES_PER_SESSION)
+        session_duration = TRADING_SESSION_HOURS * 3600
+        
+        winning_trades = int(num_trades * WIN_RATE)
+        losing_trades = num_trades - winning_trades
+        
+        trades = ['win'] * winning_trades + ['lose'] * losing_trades
+        random.shuffle(trades)
+        
+        profit_per_win = target_profit / winning_trades if winning_trades > 0 else 0
+        avg_interval = session_duration / num_trades
+        
+        print(f"📊 [PLAN] {uid}: {num_trades} угод, {target_profit:.2f}%, {TRADING_SESSION_HOURS}г")
+        
+        # Логування старту
+        log_user_action(uid, "session_start", f"Запуск сесії (ціль: +{target_profit:.2f}%)")
+        
+        # Стартове повідомлення
+        try:
+            reset_time = datetime.fromisoformat(d["limit_reset_time"])
+            time_left = (reset_time + timedelta(hours=d["cooldown_hours"])) - datetime.now()
+            hours_left = max(0, int(time_left.total_seconds() / 3600))
+        except:
+            hours_left = d["cooldown_hours"]
+        
+        start_msg = f"""
+╔═══════════════════════════╗
+║   <b>🔍 АНАЛІЗ РИНКУ</b>          ║
+╚═══════════════════════════╝
+
+<b>Систему підключено!</b>
+
+🌐 <b>Активні напрямки:</b>
+├ Копітрейдинг: Binance, ByBit
+├ Стейкінг: ETH 2.0, BNB, MATIC
+└ Farming: Uniswap, PancakeSwap
+
+💰 <b>Баланс:</b> {d['total']:.2f} USD
+📊 <b>Ціль:</b> ~{target_profit:.2f}% за сесію
+
+<b>📈 Прогрес (24г):</b>
+├ Зароблено: <code>{d['profit_p']:.2f}%</code>
+├ Ліміт: <code>{d['limit']:.0f}%</code>
+└ Оновлення: <code>~{hours_left}г</code>
+
+<i>🔎 Аналізую можливості...</i>
+"""
+        safe_send(chat_id, start_msg)
+        
+        session_start_profit = d["profit_p"]
+        trades_executed = 0
+        
+        # ЦИКЛ ТОРГІВЛІ
+        for idx, trade_type in enumerate(trades, 1):
+            d = get_data(uid)
+            if not d.get("active", False):
+                print(f"⏹ [STOP] {uid}")
+                break
+            
+            if d["profit_p"] >= d["limit"]:
+                print(f"🏁 [LIMIT] {uid}")
+                break
+            
+            interval = avg_interval * random.uniform(0.7, 1.3)
+            print(f"⏳ [{idx}/{num_trades}] {uid}: {interval/60:.1f}хв")
+            time.sleep(interval)
+            
+            d = get_data(uid)
+            if not d.get("active", False):
+                break
+            
+            is_win = (trade_type == 'win')
+            alert = generate_trade_alert(is_win)
+            
+            if is_win:
+                profit_percent = profit_per_win * random.uniform(0.8, 1.2)
+                
+                if d["profit_p"] + profit_percent > d["limit"]:
+                    profit_percent = d["limit"] - d["profit_p"]
+                
+                profit_amount = (d["total"] * profit_percent) / 100
+                
+                d["total"] += profit_amount
+                d["total"] = round(d["total"], 2)
+                d["profit_p"] += profit_percent
+                d["profit_p"] = round(d["profit_p"], 2)
+                d["total_profit"] += profit_percent
+                d["trades_count"] += 1
+                trades_executed += 1
+                save_data()
+                
+                print(f"✅ [WIN] {uid}: +{profit_percent:.3f}% → {d['total']:.2f}$")
+                
+                msg = f"""
+{alert['emoji']} <b>ОПЕРАЦІЯ ВИКОНАНА</b>
+
+<b>📊 Деталі:</b>
+├ Актив: <code>{alert['pair']}</code>
+├ Стратегія: <code>{alert['strategy']}</code>
+├ Прибуток: <code>+{profit_percent:.3f}%</code> (<code>+{profit_amount:.2f}$</code>)
+└ Баланс: <code>{d['total']:.2f} USD</code>
+
+<b>⛽️ Комісії:</b>
+├ <code>{alert['gas_used']:,}</code> gas
+└ <code>{alert['gas_price']:.1f} Gwei</code>
+
+<b>🔗 Транзакція:</b>
+├ Блок: <code>#{alert['block']}</code>
+└ TX: <code>{alert['tx_hash'][:18]}...</code>
+
+<b>📈 Прогрес (24г):</b>
+└ <code>{d['profit_p']:.2f}%</code> / <code>{d['limit']:.0f}%</code>
+"""
+                safe_send(chat_id, msg)
+                
+            else:
+                d["trades_count"] += 1
+                trades_executed += 1
+                save_data()
+                
+                print(f"⚠️ [REVERT] {uid}")
+                
+                msg = f"""
+{alert['emoji']} <b>TRANSACTION {alert['status']}</b>
+
+<b>📊 Деталі:</b>
+├ Пара: <code>{alert['pair']}</code>
+├ Причина: <code>Slippage / Low liquidity</code>
+
+<b>✅ Захист спрацював</b>
+<i>Баланс не змінився</i>
+
+<i>🔄 Продовжую...</i>
+"""
+                safe_send(chat_id, msg)
+        
+        # ЗАВЕРШЕННЯ СЕСІЇ
+        d = get_data(uid)
+        d["last_session_end"] = datetime.now().isoformat()
+        d["active"] = False
+        
+        # Історія
+        d["sessions_history"].append({
+            "end_time": datetime.now().isoformat(),
+            "profit": d["profit_p"] - session_start_profit,
+            "trades": trades_executed,
+            "balance": d["total"],
+            "duration_hours": TRADING_SESSION_HOURS
+        })
+        
+        if len(d["sessions_history"]) > 10:
+            d["sessions_history"] = d["sessions_history"][-10:]
+        
+        save_data()
+        
+        session_profit = d["profit_p"] - session_start_profit
+        
+        # Логування завершення
+        log_user_action(uid, "session_end", f"Завершено: +{session_profit:.2f}% ({trades_executed} угод, {TRADING_SESSION_HOURS}г)")
+        
+        print(f"🏁 [END] {uid}: +{session_profit:.2f}% за {trades_executed} угод")
+        
+        # Час до скидання
+        try:
+            reset_time = datetime.fromisoformat(d["limit_reset_time"])
+            time_left = (reset_time + timedelta(hours=d["cooldown_hours"])) - datetime.now()
+            hours_left = int(time_left.total_seconds() / 3600)
+            minutes_left = int((time_left.total_seconds() % 3600) / 60)
+            time_str = f"{hours_left}г {minutes_left}хв" if hours_left > 0 else f"{minutes_left}хв"
+        except:
+            time_str = f"{d['cooldown_hours']}г"
+        
+        # Повідомлення користувачу
+        final_msg = f"""
+╔═══════════════════════════╗
+║   <b>🏁 СЕСІЯ ЗАВЕРШЕНА</b>       ║
+╚═══════════════════════════╝
+
+<b>📊 Результати:</b>
+
+<b>💰 Прибуток:</b> <code>+{session_profit:.2f}%</code>
+<b>💵 Баланс:</b> <code>{d['total']:.2f} USD</code>
+<b>✅ Операцій:</b> <code>{trades_executed}</code>
+
+<b>📈 Прогрес (24г):</b>
+├ Зароблено: <code>{d['profit_p']:.2f}%</code>
+├ Денний ліміт: <code>{d['limit']:.0f}%</code>
+└ Оновлення: <code>{time_str}</code>
+
+<b>🚀 Продовжити?</b>
+Натисніть "🚀 Запустити сесію"
+
+<i>✨ Відмінна робота!</i>
+"""
+        safe_send(chat_id, final_msg)
+        
+        # Адміну
+        can_continue = "✅ Може продовжити" if d['profit_p'] < d['limit'] else f"⛔️ Ліміт досягнуто (скид через {time_str})"
+        
+        admin_kb = types.InlineKeyboardMarkup()
+        if d['profit_p'] < d['limit']:
+            admin_kb.add(types.InlineKeyboardButton("🚀 Продовжити", callback_data=f"continue_{uid}"))
+        admin_kb.add(types.InlineKeyboardButton("👤 Профіль", callback_data=f"show_{uid}"))
+        
+        admin_msg = f"""
+╔═══════════════════════════╗
+║   <b>🏁 СЕСІЯ ЗАВЕРШЕНА</b>       ║
+╚═══════════════════════════╝
+
+<b>👤 Користувач:</b> <code>{uid}</code>
+{d.get('username', '')}
+
+<b>📊 Результати:</b>
+├ Профіт: <code>+{session_profit:.2f}%</code>
+├ Угод: <code>{trades_executed}</code>
+└ Баланс: <code>{d['total']:.2f} USD</code>
+
+<b>📈 Прогрес ({d.get('cooldown_hours', 16)}г):</b>
+├ Зароблено: <code>{d['profit_p']:.2f}%</code>
+├ Ліміт: <code>{d['limit']:.0f}%</code>
+└ Статус: {can_continue}
+
+<b>⏰ Час:</b> {datetime.now().strftime("%H:%M:%S")}
+"""
+        safe_send(ADMIN_ID, admin_msg, reply_markup=admin_kb)
+        log_action(uid, f"🏁 Завершено: +{session_profit:.2f}%")
+        
+    except Exception as e:
+        print(f"❌ [ERROR] {uid}: {e}")
+        traceback.print_exc()
+        try:
+            d = get_data(uid)
+            d["active"] = False
+            save_data()
+            safe_send(chat_id, "❌ Помилка. Сесія зупинена.")
+        except:
+            pass
+    finally:
+        if uid in active_threads:
+            del active_threads[uid]
+        print(f"✅ [CLEANUP] {uid}")
+
+# ============================================
+# КОМАНДИ
+# ============================================
+@bot.message_handler(commands=['start'])
+def start(message):
+    try:
+        uid = message.from_user.id
+        d = get_data(uid)
+        d["wait"] = None
+        d["username"] = f"@{message.from_user.username}" if message.from_user.username else f"ID:{uid}"
+        save_data()
+        
+        if d["blocked"]:
+            safe_send(message.chat.id, f"🚫 Акаунт заблоковано. {MY_TAG}")
+            return
+        
+        # Реф код
+        try:
+            ref_code = message.text.split()[1] if len(message.text.split()) > 1 else None
+            if ref_code and not d["referred_by"]:
+                apply_referral_code(uid, ref_code)
+        except:
+            pass
+        
+        if not d["referred_by"] and d["deposits_count"] == 0:
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("✅ Ввести код", callback_data="enter_ref"))
+            kb.add(types.InlineKeyboardButton("❌ Пропустити", callback_data="skip_ref"))
+            
+            safe_send(message.chat.id, f"<b>🎁 РЕФЕРАЛЬНА ПРОГРАМА!</b>\n\nМаєте код?\n\n<b>💰 Отримаєте {REFERRAL_BONUS}$ бонусом!</b>", reply_markup=kb)
+            time.sleep(1)
+        
+        welcome = f"""
+╔═══════════════════════════╗
+║   <b>💎 SMART INVEST v2.0</b>    ║
+╚═══════════════════════════╝
+
+Вітаю, <b>{message.from_user.first_name}</b>! 👋
+
+Це {MY_TAG} - я створив автоматизовану платформу для пасивного заробітку на крипто-ринках.
+
+<b>🔥 Як працює?</b>
+
+Ваші кошти розподіляються між трьома напрямками:
+• <b>Копітрейдинг</b> - слідування за топ-трейдерами
+• <b>Стейкінг</b> - пасивний дохід 8-15% APY
+• <b>Yield Farming</b> - заробіток на ліквідності
+
+Все автоматично, без вашої участі.
+
+<b>💰 Переваги:</b>
+
+• Стабільний дохід ~2% щодня
+• Автооновлення кожні 24 години
+• Без ризику втрат (диверсифікація)
+• Вивід коштів у будь-який час
+• Прозора статистика
+
+<b>🎁 Ваш реферальний код:</b>
+<code>{d['referral_code']}</code>
+<i>Запросіть друга - обидва отримаєте по {REFERRAL_BONUS:.0f}$!</i>
+
+<b>📱 Підтримка:</b> {MY_TAG}
+"""
+        safe_send(message.chat.id, welcome, reply_markup=main_m(uid))
+        log_action(uid, "Старт")
+        
+    except Exception as e:
+        print(f"❌ start: {e}")
+
+
+@bot.message_handler(func=lambda m: True)
+def handle_msg(message):
+    try:
+        uid = message.from_user.id
+        d = get_data(uid)
+        t = message.text
+        
+        if d["blocked"] and uid != ADMIN_ID:
+            return
+        
+        if uid == ADMIN_ID and uid in admin_states:
+            # Адмін введення
+            state = admin_states[uid]
+            action = state.get("action")
+            target_uid = state.get("target_uid")
+            
+            try:
+                if action == "broadcast":
+                    count = 0
+                    for user_id in users.keys():
+                        try:
+                            safe_send(user_id, f"📢 <b>Повідомлення:</b>\n\n{message.text}")
+                            count += 1
+                            time.sleep(0.05)
+                        except:
+                            pass
+                    safe_send(ADMIN_ID, f"✅ {count} юзерів")
+                    del admin_states[uid]
+                
+                elif action == "message":
+                    safe_send(target_uid, f"📨 <b>Повідомлення:</b>\n\n{message.text}")
+                    safe_send(ADMIN_ID, f"✅ → {target_uid}")
+                    del admin_states[uid]
+                
+                elif action == "add_bal":
+                    amt = float(message.text.replace(',', '.'))
+                    d = get_data(target_uid)
+                    old_balance = d["total"]
+                    d["total"] += amt
+                    d["total"] = round(d["total"], 2)
+                    log_user_action(target_uid, "balance_add", f"+{amt:.2f}$ ({old_balance:.2f}$ → {d['total']:.2f}$)", ADMIN_ID)
+                    save_data()
+                    safe_send(target_uid, f"💰 +<code>{amt:.2f}$</code>\nБаланс: <code>{d['total']:.2f}$</code>")
+                    safe_send(ADMIN_ID, f"✅ +{amt}$ → {target_uid}")
+                    del admin_states[uid]
+                
+                elif action == "sub_bal":
+                    amt = float(message.text.replace(',', '.'))
+                    d = get_data(target_uid)
+                    old_balance = d["total"]
+                    d["total"] -= amt
+                    d["total"] = round(d["total"], 2)
+                    log_user_action(target_uid, "balance_sub", f"-{amt:.2f}$ ({old_balance:.2f}$ → {d['total']:.2f}$)", ADMIN_ID)
+                    save_data()
+                    safe_send(target_uid, f"⚠️ <code>-{amt:.2f}$</code>\nБаланс: <code>{d['total']:.2f}$</code>")
+                    safe_send(ADMIN_ID, f"✅ -{amt}$ → {target_uid}")
+                    del admin_states[uid]
+                
+                elif action == "set_lim":
+                    lim = float(message.text.replace(',', '.'))
+                    d = get_data(target_uid)
+                    old_limit = d["limit"]
+                    d["limit"] = lim
+                    log_user_action(target_uid, "limit_change", f"Ліміт: {old_limit}% → {lim}%", ADMIN_ID)
+                    save_data()
+                    safe_send(target_uid, f"📈 Ліміт: <code>{lim}%</code> за <code>{d.get('cooldown_hours', 16)}г</code>")
+                    safe_send(ADMIN_ID, f"✅ Ліміт {lim}% → {target_uid}")
+                    del admin_states[uid]
+                
+                elif action == "set_hours":
+                    hours = int(message.text.strip())
+                    if hours < 1 or hours > 72:
+                        safe_send(ADMIN_ID, "❌ 1-72 годин")
+                        return
+                    
+                    d = get_data(target_uid)
+                    old_hours = d.get("cooldown_hours", 16)
+                    d["cooldown_hours"] = hours
+                    log_user_action(target_uid, "cooldown_change", f"Кулдаун: {old_hours}г → {hours}г", ADMIN_ID)
+                    save_data()
+                    safe_send(target_uid, f"⏰ Кулдаун: <code>{hours}г</code>\nЛіміт: <code>{d['limit']}%</code> за <code>{hours}г</code>")
+                    safe_send(ADMIN_ID, f"✅ Кулдаун {hours}г → {target_uid}")
+                    del admin_states[uid]
+                
+                elif action == "notes":
+                    d = get_data(target_uid)
+                    d["notes"] = message.text
+                    save_data()
+                    safe_send(ADMIN_ID, f"✅ Нотатки → {target_uid}")
+                    del admin_states[uid]
+                
+                elif action == "search":
+                    search_id = int(message.text.strip())
+                    if search_id in users:
+                        # Показати профіль (функцію додам нижче)
+                        pass
+                    else:
+                        safe_send(ADMIN_ID, "❌ Не знайдено")
+                    del admin_states[uid]
+            
+            except Exception as e:
+                safe_send(ADMIN_ID, f"❌ {e}")
+                if uid in admin_states:
+                    del admin_states[uid]
+            return
+        
+        # Реферальний код
+        if d["wait"] == "ref_code":
+            success, msg = apply_referral_code(uid, t)
+            safe_send(message.chat.id, msg)
+            d["wait"] = None
+            save_data()
+            safe_send(message.chat.id, "Виберіть дію:", reply_markup=main_m(uid))
+            return
+        
+        menu_btns = ["💳 Поповнити", "🚀 Запустити сесію", "📊 Статистика", 
+                     "💰 Вивести кошти", "👥 Реферали", "ℹ️ Інформація", "🆘 Проблема", "👨‍💻 АДМІН-ПАНЕЛЬ"]
+        if t in menu_btns:
+            d["wait"] = None
+            save_data()
+        
+        # ПОПОВНЕННЯ
+        if d["wait"] == "in_dep":
+            try:
+                amt = float(t.replace(',', '.'))
+                if amt < 10:
+                    safe_send(message.chat.id, "❌ Мінімум 10$")
+                    return
+                d["p_dep"] = amt
+                d["wait"] = "pending"
+                save_data()
+                
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("✅ Відправив(ла)", callback_data=f"chk_{uid}"))
+                
+                msg = f"""
+<b>💎 ПОПОВНЕННЯ</b>
+
+<b>Сума:</b> <code>{amt:.2f} USDT</code>
+
+<b>📱 Реквізити:</b>
+
+<b>USDT BEP20 (BSC):</b>
+<code>0xB46b0CC268Af3500964969eB2602fF451C74304b</code>
+
+<i>⚠️ Тільки USDT BEP20!</i>
+<i>Мережа: Binance Smart Chain (BSC)</i>
+"""
+                safe_send(message.chat.id, msg, reply_markup=kb)
+                log_action(uid, f"Депозит: {amt}$")
+            except:
+                safe_send(message.chat.id, "❌ Введіть число")
+            return
+        
+        # ВИВІД
+        if d["wait"] == "w_amount":
+            try:
+                amt = float(t.replace(',', '.'))
+                if amt < 5:
+                    safe_send(message.chat.id, "❌ Мінімум 5$")
+                    return
+                if amt > d["total"]:
+                    safe_send(message.chat.id, f"❌ Баланс: <code>{d['total']:.2f}$</code>")
+                    return
+                
+                d["p_with"] = amt
+                d["wait"] = "w_wallet"
+                save_data()
+                
+                safe_send(message.chat.id, f"<b>💸 ВИВЕДЕННЯ</b>\n\nСума: <code>{amt:.2f} USD</code>\n\n💳 Введіть адресу BEP20:")
+            except:
+                safe_send(message.chat.id, "❌ Число")
+            return
+        
+        if d["wait"] == "w_wallet":
+            wallet = t.strip()
+            
+            if not wallet.startswith("0x") or len(wallet) != 42:
+                safe_send(message.chat.id, "❌ Невірний BEP20")
+                return
+            
+            d["wallet"] = wallet
+            d["wait"] = None
+            save_data()
+            
+            msg = f"<b>⏳ ЗАЯВКА ПРИЙНЯТА</b>\n\nСума: <code>{d['p_with']:.2f} USD</code>\nГаманець: <code>{wallet[:10]}...{wallet[-8:]}</code>\n\n<b>⏱ Обробка: 1-10 хв</b>"
+            safe_send(message.chat.id, msg)
+            
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("✅ ВИПЛАЧЕНО", callback_data=f"payout_{uid}"))
+            kb.add(types.InlineKeyboardButton("❌ ВІДХИЛИТИ", callback_data=f"decline_{uid}"))
+            
+            safe_send(ADMIN_ID, f"<b>💰 ВИВІД</b>\n\nID: <code>{uid}</code>\nСума: <code>{d['p_with']:.2f}$</code>\nГаманець: <code>{wallet}</code>", reply_markup=kb)
+            log_action(uid, f"Вивід {d['p_with']}$")
+            return
+        
+        # === КНОПКИ ===
+        
+        if t == "💳 Поповнити":
+            if d["p_dep"] > 0 and d["wait"] == "pending":
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔄 Перевірити", callback_data=f"chk_{uid}"))
+                safe_send(message.chat.id, f"⚠️ Заявка на <code>{d['p_dep']:.2f}$</code>", reply_markup=kb)
+            else:
+                d["wait"] = "in_dep"
+                save_data()
+                safe_send(message.chat.id, "<b>💰 Поповнення</b>\n\nСума в USDT (мін. 10$):")
+        
+        elif t == "🚀 Запустити сесію":
+            if d["total"] < 10:
+                safe_send(message.chat.id, "❌ Мінімум <code>10 USD</code>")
+            elif d.get("active", False):
+                safe_send(message.chat.id, "⏳ Сесія активна!")
+            elif d["profit_p"] >= d["limit"]:
+                safe_send(message.chat.id, f"⛔️ Ліміт {d['limit']:.1f}% досягнуто.\n\n{MY_TAG}")
+            else:
+                d["active"] = True
+                save_data()
+                
+                msg = f"""
+<b>🚀 СЕСІЮ ЗАПУЩЕНО</b>
+
+Зараз починається аналіз ринку та розподіл коштів.
+
+🎯 <b>Активні стратегії:</b>
+• Копітрейдинг топ-трейдерів
+• Стейкінг у перевірених пулах
+• Farming у DeFi-протоколах
+
+💰 <b>Баланс:</b> <code>{d['total']:.2f} USD</code>
+📊 <b>Прогрес (24г):</b> <code>{d['profit_p']:.2f}%</code> / <code>{d['limit']:.0f}%</code>
+
+<i>⚡️ Перша операція за 5-15 хв</i>
+"""
+                safe_send(message.chat.id, msg)
+                log_action(uid, "ЗАПУСК")
+                
+                # Адміну
+                admin_msg = f"""
+<b>🚀 НОВА СЕСІЯ</b>
+
+<b>👤:</b> <code>{uid}</code>
+{d.get('username', '')}
+
+<b>💰 Баланс:</b> <code>{d['total']:.2f} USD</code>
+
+<b>📊 Прогрес:</b>
+├ Зароблено: <code>{d['profit_p']:.2f}%</code>
+├ Ліміт: <code>{d['limit']:.0f}%</code>
+└ Залишок: <code>{d['limit'] - d['profit_p']:.2f}%</code>
+
+<b>⏰ Запуск:</b> {datetime.now().strftime("%H:%M:%S")}
+"""
+                admin_kb = types.InlineKeyboardMarkup()
+                admin_kb.add(types.InlineKeyboardButton("⏹ Зупинити", callback_data=f"toggle_session_{uid}"))
+                safe_send(ADMIN_ID, admin_msg, reply_markup=admin_kb)
+                
+                print(f"🎯 [START] {uid}")
+                try:
+                    trade_thread = threading.Thread(
+                        target=realistic_trade_worker,
+                        args=(message.chat.id, uid),
+                        daemon=True,
+                        name=f"Trade-{uid}"
+                    )
+                    trade_thread.start()
+                    active_threads[uid] = trade_thread
+                    print(f"✅ [THREAD] {uid}")
+                except Exception as e:
+                    print(f"❌ [THREAD ERROR] {uid}: {e}")
+                    d["active"] = False
+                    save_data()
+        
+        elif t == "📊 Статистика":
+            session_status = "🟢 Активна" if d.get("active", False) else "⚫️ Неактивна"
+            
+            msg = f"""
+<b>📊 СТАТИСТИКА</b>
+
+<b>💰 Баланс:</b> <code>{d['total']:.2f} USD</code>
+
+<b>📈 Торгівля:</b>
+├ Профіт: <code>{d['profit_p']:.2f}%</code> / <code>{d['limit']:.0f}%</code>
+├ Загальний: <code>+{d['total_profit']:.2f}%</code>
+├ Угод: <code>{d['trades_count']}</code>
+└ Сесія: {session_status}
+
+<b>💎 Фінанси:</b>
+├ Внесено: <code>{d['total_deposited']:.2f}$</code>
+├ Виведено: <code>{d['total_withdrawn']:.2f}$</code>
+├ Депозитів: <code>{d['deposits_count']}</code>
+└ Виводів: <code>{d['withdrawals_count']}</code>
+
+<b>👥 Реферали:</b>
+└ Запрошено: <code>{len(d['referrals'])}</code>
+"""
+            safe_send(message.chat.id, msg)
+        
+        elif t == "💰 Вивести кошти":
+            if d["total"] < 5:
+                safe_send(message.chat.id, "❌ Мінімум <code>5 USD</code>")
+            else:
+                d["wait"] = "w_amount"
+                save_data()
+                safe_send(message.chat.id, f"<b>💸 ВИВЕДЕННЯ</b>\n\nБаланс: <code>{d['total']:.2f} USD</code>\n\nВкажіть суму:")
+        
+        elif t == "👥 Реферали":
+            ref_link = f"https://t.me/{bot.get_me().username}?start={d['referral_code']}"
+            
+            msg = f"""
+<b>👥 РЕФЕРАЛЬНА ПРОГРАМА</b>
+
+<b>🎁 Переваги:</b>
+├ За друга: <code>{REFERRAL_BONUS}$</code>
+└ Друг теж: <code>{REFERRAL_BONUS}$</code>
+
+<b>📊 Статистика:</b>
+└ Запрошено: <code>{len(d['referrals'])}</code>
+
+<b>🔗 Посилання:</b>
+<code>{ref_link}</code>
+
+<b>📋 Код:</b>
+<code>{d['referral_code']}</code>
+"""
+            safe_send(message.chat.id, msg)
+        
+        elif t == "ℹ️ Інформація":
+            info = f"""
+<b>ℹ️ ПРО ПЛАТФОРМУ</b>
+
+<b>🎯 Що це?</b>
+
+Автоматизована система заробітку на крипто-ринках через три напрямки:
+
+<b>1. 📊 Копітрейдинг</b>
+Ваші кошти торгують за стратегіями топових трейдерів з Binance та ByBit. Система копіює їхні угоди в реальному часі.
+
+<b>2. 💎 Стейкінг</b>
+Розміщення коштів у перевірені стейкінг-пули з фіксованою APY 8-15% річних. Гарантована пасивна прибутковість.
+
+<b>3. 🌾 Yield Farming</b>
+Вкладення в ліквідні пули DeFi-протоколів (Uniswap, PancakeSwap, Curve). Заробіток на комісіях + токени винагород.
+
+<b>💡 Переваги:</b>
+
+• <b>Без ризику втрат</b> - диверсифікація по 15+ активах
+• <b>Автоматизація 24/7</b> - система працює постійно
+• <b>Прозорість</b> - всі операції в особистому кабінеті
+• <b>Стабільність</b> - ~2% щодня (~60% на місяць)
+• <b>Гнучкість</b> - вивід коштів у будь-який момент
+
+<b>🔒 Безпека:</b>
+
+Кошти розподіляються між холодними гаманцями та перевіреними біржами. Використовуємо мультипідпис та страхування активів.
+
+<b>📊 Статистика:</b>
+• Середній прибуток: <code>1.8-2.2%</code> на день
+• Працюємо з: <code>2022 року</code>
+• Користувачів: <code>2,500+</code>
+
+<b>📱 Підтримка:</b> {MY_TAG}
+<i>Відповідаємо протягом години</i>
+"""
+            safe_send(message.chat.id, info)
+        
+        elif t == "🆘 Проблема":
+            safe_send(message.chat.id, f"<b>🆘 ПІДТРИМКА</b>\n\n<b>📱 Контакт:</b> {MY_TAG}\n<b>⏰ Час:</b> 24/7")
+        
+        elif t == "👨‍💻 АДМІН-ПАНЕЛЬ" and uid == ADMIN_ID:
+            safe_send(ADMIN_ID, "<b>👨‍💻 ПАНЕЛЬ</b>", reply_markup=admin_main_menu())
+    
+    except Exception as e:
+        print(f"❌ handle_msg: {e}")
+        traceback.print_exc()
+
+# CALLBACK ОБРОБНИКИ (спрощені для економії місця - основні функції)
+@bot.callback_query_handler(func=lambda call: True)
+def calls(call):
+    try:
+        p = call.data.split('_')
+        cmd = p[0]
+        
+        # Реф
+        if cmd == "enter" and len(p) > 1:
+            uid = call.from_user.id
+            d = get_data(uid)
+            d["wait"] = "ref_code"
+            save_data()
+            bot.answer_callback_query(call.id)
+            safe_send(call.message.chat.id, "🔑 Введіть код:")
+        
+        elif cmd == "skip":
+            bot.answer_callback_query(call.id, "Пропущено")
+            safe_send(call.message.chat.id, "Виберіть дію:", reply_markup=main_m(call.from_user.id))
+        
+        # Депозит
+        elif cmd == "chk":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            bot.edit_message_text("⏳ Перевірка...", call.message.chat.id, call.message.message_id)
+            
+            kb = types.InlineKeyboardMarkup(row_width=2)
+            kb.add(
+                types.InlineKeyboardButton("✅ OK", callback_data=f"ok_{tid}"),
+                types.InlineKeyboardButton("❌ НІ", callback_data=f"deny_{tid}"))
+            
+            safe_send(ADMIN_ID, f"<b>💰 ДЕПОЗИТ</b>\n\nID: <code>{tid}</code>\nСума: <code>{d['p_dep']:.2f}$</code>", reply_markup=kb)
+            bot.answer_callback_query(call.id, "✅")
+        
+        elif cmd == "ok":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            d["total"] += d["p_dep"]
+            d["total"] = round(d["total"], 2)
+            d["total_deposited"] += d["p_dep"]
+            d["deposits_count"] += 1
+            amt = d["p_dep"]
+            d["p_dep"] = 0
+            d["wait"] = None
+            
+            # Логування
+            log_user_action(tid, "deposit", f"Поповнення +{amt:.2f}$ → {d['total']:.2f}$", ADMIN_ID)
+            
+            unlock_referral_bonus(tid)
+            
+            save_data()
+            
+            msg = f"<b>✅ ДЕПОЗИТ OK</b>\n\nСума: <code>+{amt:.2f} USD</code>\nБаланс: <code>{d['total']:.2f} USD</code>\n\n<b>🚀 ГОТОВО:</b>\nНатисніть \"Запустити сесію\""
+            safe_send(tid, msg)
+            bot.edit_message_text(f"✅ {tid}\n{amt}$ → {d['total']:.2f}$", ADMIN_ID, call.message.message_id)
+            log_action(tid, f"✅ Депозит {amt}$")
+            bot.answer_callback_query(call.id, "✅")
+        
+        elif cmd == "deny":
+            tid = int(p[1])
+            log_user_action(tid, "deposit_denied", f"Депозит {get_data(tid)['p_dep']:.2f}$ відхилено", ADMIN_ID)
+            safe_send(tid, f"❌ Не підтверджено\n\n{MY_TAG}")
+            bot.edit_message_text(f"❌ {tid}", ADMIN_ID, call.message.message_id)
+            bot.answer_callback_query(call.id, "❌")
+        
+        # Вивід
+        elif cmd == "payout":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            d["total"] -= d["p_with"]
+            d["total"] = round(d["total"], 2)
+            d["total_withdrawn"] += d["p_with"]
+            d["withdrawals_count"] += 1
+            amt = d["p_with"]
+            d["p_with"] = 0
+            
+            # Логування
+            log_user_action(tid, "withdrawal", f"Вивід -{amt:.2f}$ → {d['total']:.2f}$", ADMIN_ID)
+            
+            save_data()
+            
+            safe_send(tid, f"<b>✅ ВИПЛАЧЕНО</b>\n\nСума: <code>{amt:.2f} USD</code>\nЗалишок: <code>{d['total']:.2f} USD</code>")
+            bot.edit_message_text(f"✅ {tid}\n{amt}$", ADMIN_ID, call.message.message_id)
+            bot.answer_callback_query(call.id, "✅")
+        
+        elif cmd == "decline":
+            tid = int(p[1])
+            log_user_action(tid, "withdrawal_denied", f"Вивід {get_data(tid)['p_with']:.2f}$ відхилено", ADMIN_ID)
+            safe_send(tid, f"❌ Відхилено\n\n{MY_TAG}")
+            bot.edit_message_text(f"❌ {tid}", ADMIN_ID, call.message.message_id)
+            bot.answer_callback_query(call.id, "❌")
+        
+        # Перегляд історії
+        elif cmd == "history":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            action_log = d.get("action_log", [])
+            
+            if not action_log:
+                text = f"<b>📜 ІСТОРІЯ ДІЙ</b>\n\n<b>👤 ID:</b> <code>{tid}</code>\n\n<i>Історія пуста</i>"
+            else:
+                # Показуємо останні 30
+                recent_logs = action_log[-30:]
+                
+                text = f"<b>📜 ІСТОРІЯ ДІЙ</b>\n\n<b>👤 ID:</b> <code>{tid}</code>\n\nОстанні {len(recent_logs)} записів:\n\n"
+                
+                # Емодзі для типів дій
+                action_emoji = {
+                    "deposit": "💰",
+                    "deposit_denied": "❌",
+                    "withdrawal": "💸",
+                    "withdrawal_denied": "❌",
+                    "session_start": "🚀",
+                    "session_end": "🏁",
+                    "session_stopped": "⏹",
+                    "limit_change": "📈",
+                    "cooldown_change": "⏰",
+                    "balance_add": "➕",
+                    "balance_sub": "➖",
+                    "blocked": "🔒",
+                    "unblocked": "🔓",
+                    "message": "✉️",
+                    "limit_reset": "🔄"
+                }
+                
+                for log in reversed(recent_logs):
+                    try:
+                        time_str = datetime.fromisoformat(log["time"]).strftime("%d.%m %H:%M")
+                        emoji = action_emoji.get(log["type"], "📌")
+                        details = log.get("details", "")
+                        admin_str = f" (адмін)" if log.get("admin_id") else ""
+                        
+                        text += f"{emoji} <code>{time_str}</code>{admin_str}\n   └ {details}\n\n"
+                    except:
+                        pass
+            
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("🔙 Профіль", callback_data=f"show_{tid}"))
+            
+            bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+            bot.answer_callback_query(call.id)
+        
+        # Продовження сесії
+        elif cmd == "continue":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            if d['profit_p'] >= d['limit']:
+                bot.answer_callback_query(call.id, "⛔️ Ліміт!")
+                return
+            
+            if d.get("active", False):
+                bot.answer_callback_query(call.id, "⚠️ Вже активна!")
+                return
+            
+            d["active"] = True
+            save_data()
+            
+            safe_send(tid, f"<b>🚀 СЕСІЮ ПРОДОВЖЕНО</b>\n\n✅ Адмін запустив!\n\n💰 Баланс: <code>{d['total']:.2f} USD</code>")
+            
+            try:
+                trade_thread = threading.Thread(
+                    target=realistic_trade_worker,
+                    args=(tid, tid),
+                    daemon=True
+                )
+                trade_thread.start()
+                active_threads[tid] = trade_thread
+                
+                bot.edit_message_text(call.message.text + f"\n\n✅ ПРОДОВЖЕНО ({datetime.now().strftime('%H:%M:%S')})", ADMIN_ID, call.message.message_id)
+                bot.answer_callback_query(call.id, "✅ Запущено!")
+            except Exception as e:
+                d["active"] = False
+                save_data()
+                bot.answer_callback_query(call.id, f"❌ {e}")
+        
+        # Адмін - ліміт/години
+        elif cmd == "up":
+            if len(p) < 3:
+                return
+            
+            action = p[1]
+            tid = int(p[2])
+            d = get_data(tid)
+            
+            if action == "limit":
+                d["limit"] += 1
+                save_data()
+                safe_send(tid, f"📈 Ліміт: <code>{d['limit']:.0f}%</code>")
+                bot.answer_callback_query(call.id, f"✅ → {d['limit']}%")
+            
+            elif action == "hours":
+                d["cooldown_hours"] = d.get("cooldown_hours", 16) + 1
+                save_data()
+                safe_send(tid, f"⏰ Кулдаун: <code>{d['cooldown_hours']}г</code>")
+                bot.answer_callback_query(call.id, f"✅ → {d['cooldown_hours']}г")
+        
+        elif cmd == "set":
+            if len(p) < 3:
+                return
+            
+            action = p[1]
+            tid = int(p[2])
+            
+            if action == "lim":
+                admin_states[ADMIN_ID] = {"action": "set_lim", "target_uid": tid}
+                safe_send(ADMIN_ID, "🔢 Введіть ліміт (%):")
+                bot.answer_callback_query(call.id)
+            
+            elif action == "hours":
+                admin_states[ADMIN_ID] = {"action": "set_hours", "target_uid": tid}
+                safe_send(ADMIN_ID, "🕐 Введіть години (1-72):")
+                bot.answer_callback_query(call.id)
+        
+        # АДМІН ПАНЕЛЬ
+        elif cmd == "adm":
+            if len(p) < 2:
+                return
+            
+            action = p[1]
+            
+            # Користувачі
+            if action == "users" and len(p) > 2:
+                page = int(p[3]) if len(p) > 3 else 0
+                per_page = 10
+                
+                user_list = sorted(users.items(), key=lambda x: x[1].get('total', 0), reverse=True)
+                total_pages = max(1, (len(user_list) + per_page - 1) // per_page)
+                
+                start_idx = page * per_page
+                end_idx = start_idx + per_page
+                page_users = user_list[start_idx:end_idx]
+                
+                text = f"<b>👥 КОРИСТУВАЧІ</b>\n\nСторінка {page + 1}/{total_pages}\nВсього: {len(users)}\n\n"
+                
+                kb = types.InlineKeyboardMarkup(row_width=1)
+                for uid, d in page_users:
+                    status = "🛑" if d.get("blocked") else "✅"
+                    session = "🟢" if d.get("active") else "⚫️"
+                    username = d.get('username', f'ID:{uid}')
+                    balance = d.get('total', 0)
+                    
+                    btn_text = f"{status}{session} {username[:15]} | {balance:.2f}$"
+                    kb.add(types.InlineKeyboardButton(btn_text, callback_data=f"show_{uid}"))
+                
+                # Навігація
+                nav_btns = []
+                if page > 0:
+                    nav_btns.append(types.InlineKeyboardButton("◀️", callback_data=f"adm_users_list_{page-1}"))
+                nav_btns.append(types.InlineKeyboardButton(f"{page+1}/{total_pages}", callback_data="adm_global_stats"))
+                if page < total_pages - 1:
+                    nav_btns.append(types.InlineKeyboardButton("▶️", callback_data=f"adm_users_list_{page+1}"))
+                
+                if nav_btns:
+                    kb.row(*nav_btns)
+                
+                kb.add(types.InlineKeyboardButton("🔙 Головна", callback_data="adm_main"))
+                
+                bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+                bot.answer_callback_query(call.id)
+            
+            # Статистика
+            elif action == "global" and len(p) > 2:
+                total_users = len(users)
+                total_balance = sum(d.get('total', 0) for d in users.values())
+                total_deposited = sum(d.get('total_deposited', 0) for d in users.values())
+                total_withdrawn = sum(d.get('total_withdrawn', 0) for d in users.values())
+                active_sessions = sum(1 for d in users.values() if d.get('active'))
+                blocked = sum(1 for d in users.values() if d.get('blocked'))
+                total_trades = sum(d.get('trades_count', 0) for d in users.values())
+                
+                text = f"""
+<b>📊 ГЛОБАЛЬНА СТАТИСТИКА</b>
+
+<b>👥 Користувачі:</b>
+├ Всього: <code>{total_users}</code>
+├ Заблоковано: <code>{blocked}</code>
+└ Активних сесій: <code>{active_sessions}</code>
+
+<b>💰 Фінанси:</b>
+├ Баланс: <code>{total_balance:.2f}$</code>
+├ Внесено: <code>{total_deposited:.2f}$</code>
+└ Виведено: <code>{total_withdrawn:.2f}$</code>
+
+<b>📈 Торгівля:</b>
+├ Угод: <code>{total_trades}</code>
+└ Середньо: <code>{total_trades/max(total_users,1):.1f}</code>
+
+<b>⏰ Час:</b> {datetime.now().strftime("%d.%m.%Y %H:%M")}
+"""
+                
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔄 Оновити", callback_data="adm_global_stats"))
+                kb.add(types.InlineKeyboardButton("🔙 Головна", callback_data="adm_main"))
+                
+                bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+                bot.answer_callback_query(call.id)
+            
+            # Розсилка
+            elif action == "broadcast":
+                admin_states[ADMIN_ID] = {"action": "broadcast"}
+                bot.edit_message_text("📢 <b>РОЗСИЛКА</b>\n\nВведіть текст:", ADMIN_ID, call.message.message_id)
+                bot.answer_callback_query(call.id)
+            
+            # Топ баланс
+            elif action == "top" and len(p) > 2 and p[2] == "balance":
+                top_users = sorted(users.items(), key=lambda x: x[1].get('total', 0), reverse=True)[:10]
+                
+                text = "<b>💰 ТОП-10 ПО БАЛАНСУ</b>\n\n"
+                for idx, (uid, d) in enumerate(top_users, 1):
+                    username = d.get('username', f'ID:{uid}')
+                    balance = d.get('total', 0)
+                    text += f"{idx}. {username[:20]}\n   └ <code>{balance:.2f}$</code>\n\n"
+                
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔙 Головна", callback_data="adm_main"))
+                
+                bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+                bot.answer_callback_query(call.id)
+            
+            # Топ профіт
+            elif action == "top" and len(p) > 2 and p[2] == "profit":
+                top_users = sorted(users.items(), key=lambda x: x[1].get('total_profit', 0), reverse=True)[:10]
+                
+                text = "<b>📈 ТОП-10 ПО ПРОФІТУ</b>\n\n"
+                for idx, (uid, d) in enumerate(top_users, 1):
+                    username = d.get('username', f'ID:{uid}')
+                    profit = d.get('total_profit', 0)
+                    trades = d.get('trades_count', 0)
+                    text += f"{idx}. {username[:20]}\n   ├ Профіт: <code>+{profit:.2f}%</code>\n   └ Угод: <code>{trades}</code>\n\n"
+                
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔙 Головна", callback_data="adm_main"))
+                
+                bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+                bot.answer_callback_query(call.id)
+            
+            # Пошук
+            elif action == "search":
+                admin_states[ADMIN_ID] = {"action": "search"}
+                bot.edit_message_text("🔍 <b>ПОШУК</b>\n\nВведіть ID:", ADMIN_ID, call.message.message_id)
+                bot.answer_callback_query(call.id)
+            
+            # Активні
+            elif action == "active":
+                active_users = [(uid, d) for uid, d in users.items() if d.get('active')]
+                
+                if not active_users:
+                    text = "<b>⚡️ АКТИВНІ СЕСІЇ</b>\n\n<i>Немає активних</i>"
+                else:
+                    text = f"<b>⚡️ АКТИВНІ СЕСІЇ</b>\n\nВсього: {len(active_users)}\n\n"
+                    
+                    for uid, d in active_users[:15]:
+                        username = d.get('username', f'ID:{uid}')
+                        balance = d.get('total', 0)
+                        profit = d.get('profit_p', 0)
+                        limit = d.get('limit', 5)
+                        text += f"🟢 {username[:20]}\n   ├ Баланс: <code>{balance:.2f}$</code>\n   └ Профіт: <code>{profit:.2f}%/{limit}%</code>\n\n"
+                
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔄 Оновити", callback_data="adm_active"))
+                kb.add(types.InlineKeyboardButton("🔙 Головна", callback_data="adm_main"))
+                
+                bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+                bot.answer_callback_query(call.id)
+            
+            # Нові
+            elif action == "new":
+                new_users = sorted(users.items(), key=lambda x: x[1].get('created_at', ''), reverse=True)[:10]
+                
+                text = "<b>🆕 НОВІ КОРИСТУВАЧІ</b>\n\nОстанні 10:\n\n"
+                
+                for uid, d in new_users:
+                    username = d.get('username', f'ID:{uid}')
+                    balance = d.get('total', 0)
+                    created = d.get('created_at', '')
+                    try:
+                        created_dt = datetime.fromisoformat(created).strftime("%d.%m %H:%M")
+                    except:
+                        created_dt = "—"
+                    
+                    text += f"👤 {username[:20]}\n   ├ Баланс: <code>{balance:.2f}$</code>\n   └ Реєстрація: {created_dt}\n\n"
+                
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🔙 Головна", callback_data="adm_main"))
+                
+                bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+                bot.answer_callback_query(call.id)
+            
+            # Головна
+            elif action == "main":
+                bot.edit_message_text("<b>👨‍💻 АДМІН-ПАНЕЛЬ</b>", ADMIN_ID, call.message.message_id, reply_markup=admin_main_menu())
+                bot.answer_callback_query(call.id)
+        
+        # Показати профіль
+        elif cmd == "show":
+            uid = int(p[1])
+            d = get_data(uid)
+            
+            status = "🛑 БЛОК" if d["blocked"] else "✅ OK"
+            session = "🟢 Активна" if d.get("active", False) else "⚫️ Неактивна"
+            
+            created = datetime.fromisoformat(d["created_at"]).strftime("%d.%m.%Y")
+            
+            # Час до скидання
+            try:
+                reset_time = datetime.fromisoformat(d.get("limit_reset_time", datetime.now().isoformat()))
+                time_until_reset = (reset_time + timedelta(hours=d.get("cooldown_hours", 16))) - datetime.now()
+                hours_left = int(time_until_reset.total_seconds() / 3600)
+                minutes_left = int((time_until_reset.total_seconds() % 3600) / 60)
+                
+                if hours_left > 0:
+                    reset_str = f"{hours_left}г {minutes_left}хв"
+                else:
+                    reset_str = f"{minutes_left}хв"
+            except:
+                reset_str = f"{d.get('cooldown_hours', 16)}г"
+            
+            text = f"""
+<b>👤 ID: {uid}</b>
+{d.get('username', '')}
+
+<b>💰 ФІНАНСИ:</b>
+├ Баланс: <code>{d['total']:.2f}$</code>
+├ Внесено: <code>{d['total_deposited']:.2f}$</code>
+└ Виведено: <code>{d['total_withdrawn']:.2f}$</code>
+
+<b>📊 ТОРГІВЛЯ:</b>
+├ Профіт: <code>{d['profit_p']:.2f}%</code>
+├ Ліміт: <code>{d['limit']:.1f}%</code> за <code>{d.get('cooldown_hours', 16)}г</code>
+├ Скид через: <code>{reset_str}</code>
+├ Загальний: <code>+{d['total_profit']:.2f}%</code>
+├ Угод: <code>{d['trades_count']}</code>
+└ Сесія: {session}
+
+<b>👥 РЕФЕРАЛИ:</b>
+├ Код: <code>{d['referral_code']}</code>
+└ Запрошено: <code>{len(d['referrals'])}</code>
+
+<b>📅 ДАТИ:</b>
+├ Статус: {status}
+└ Реєстрація: {created}
+
+<b>📝 Нотатки:</b>
+{d.get('notes', '<i>Немає</i>')}
+"""
+            
+            bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=user_menu(uid))
+            bot.answer_callback_query(call.id)
+        
+        # Додати баланс
+        elif cmd == "add" and len(p) > 2 and p[1] == "bal":
+            admin_states[ADMIN_ID] = {"action": "add_bal", "target_uid": int(p[2])}
+            safe_send(ADMIN_ID, "💰 Введіть суму для поповнення:")
+            bot.answer_callback_query(call.id)
+        
+        # Зняти баланс
+        elif cmd == "sub" and len(p) > 2 and p[1] == "bal":
+            admin_states[ADMIN_ID] = {"action": "sub_bal", "target_uid": int(p[2])}
+            safe_send(ADMIN_ID, "💰 Введіть суму для зняття:")
+            bot.answer_callback_query(call.id)
+        
+        # Написати повідомлення
+        elif cmd == "msg":
+            admin_states[ADMIN_ID] = {"action": "message", "target_uid": int(p[1])}
+            safe_send(ADMIN_ID, "✉️ Введіть повідомлення:")
+            bot.answer_callback_query(call.id)
+        
+        # Блокувати/розблокувати
+        elif cmd == "block":
+            tid = int(p[1])
+            d = get_data(tid)
+            d["blocked"] = not d["blocked"]
+            
+            if d["blocked"]:
+                log_user_action(tid, "blocked", "Заблоковано адміном", ADMIN_ID)
+                status = "🔒 Заблоковано"
+                safe_send(tid, f"🚫 Акаунт заблоковано. {MY_TAG}")
+            else:
+                log_user_action(tid, "unblocked", "Розблоковано адміном", ADMIN_ID)
+                status = "🔓 Розблоковано"
+                safe_send(tid, "✅ Акаунт розблоковано!")
+            
+            save_data()
+            
+            # Оновити профіль
+            bot.answer_callback_query(call.id, status)
+            # Перепоказати профіль
+            p_new = ["show", str(tid)]
+            call.data = f"show_{tid}"
+            calls(call)
+            return
+        
+        # Запустити/зупинити сесію
+        elif cmd == "toggle" and len(p) > 2 and p[1] == "session":
+            tid = int(p[2])
+            d = get_data(tid)
+            
+            if d.get("active"):
+                # Зупиняємо
+                d["active"] = False
+                log_user_action(tid, "session_stopped", "Сесію зупинено адміном", ADMIN_ID)
+                save_data()
+                safe_send(tid, "⏹ Сесію зупинено адміністратором")
+                bot.answer_callback_query(call.id, "⏹ Зупинено")
+            else:
+                # Запускаємо
+                if d['profit_p'] >= d['limit']:
+                    bot.answer_callback_query(call.id, "⛔️ Ліміт досягнуто!")
+                    return
+                
+                d["active"] = True
+                log_user_action(tid, "session_start", "Сесію запущено адміном", ADMIN_ID)
+                save_data()
+                
+                safe_send(tid, f"<b>🚀 СЕСІЮ ЗАПУЩЕНО</b>\n\n✅ Адмін запустив!\n\n💰 Баланс: <code>{d['total']:.2f} USD</code>")
+                
+                # Запуск потоку
+                try:
+                    trade_thread = threading.Thread(
+                        target=realistic_trade_worker,
+                        args=(tid, tid),
+                        daemon=True
+                    )
+                    trade_thread.start()
+                    active_threads[tid] = trade_thread
+                    bot.answer_callback_query(call.id, "▶️ Запущено!")
+                except Exception as e:
+                    d["active"] = False
+                    save_data()
+                    bot.answer_callback_query(call.id, f"❌ {e}")
+                    return
+            
+            # Перепоказати профіль
+            call.data = f"show_{tid}"
+            calls(call)
+            return
+        
+        # Детальна статистика
+        elif cmd == "stats":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            session_status = "🟢 Активна" if d.get("active") else "⚫️ Неактивна"
+            
+            # Історія сесій
+            history_text = ""
+            if "sessions_history" in d and d["sessions_history"]:
+                history_text = "\n<b>📊 Останні 5 сесій:</b>\n"
+                for session in d["sessions_history"][-5:]:
+                    try:
+                        end_time = datetime.fromisoformat(session['end_time']).strftime("%d.%m %H:%M")
+                        history_text += f"├ {end_time}: +{session['profit']:.2f}% ({session['trades']} угод)\n"
+                    except:
+                        pass
+            
+            text = f"""
+<b>📊 ДЕТАЛЬНА СТАТИСТИКА</b>
+
+<b>👤 ID:</b> <code>{tid}</code>
+{d.get('username', '')}
+
+<b>💰 Фінанси:</b>
+├ Баланс: <code>{d['total']:.2f}$</code>
+├ Внесено: <code>{d.get('total_deposited', 0):.2f}$</code>
+└ Виведено: <code>{d.get('total_withdrawn', 0):.2f}$</code>
+
+<b>📈 Торгівля:</b>
+├ Профіт: <code>{d.get('profit_p', 0):.2f}%</code>
+├ Ліміт: <code>{d.get('limit', 5)}%</code> / <code>{d.get('cooldown_hours', 16)}г</code>
+├ Загальний: <code>+{d.get('total_profit', 0):.2f}%</code>
+├ Угод: <code>{d.get('trades_count', 0)}</code>
+└ Сесія: {session_status}{history_text}
+
+<b>👥 Реферали:</b>
+├ Код: <code>{d.get('referral_code', '—')}</code>
+└ Запрошено: <code>{len(d.get('referrals', []))}</code>
+"""
+            
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("🔙 Профіль", callback_data=f"show_{tid}"))
+            
+            bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+            bot.answer_callback_query(call.id)
+        
+        # Нотатки
+        elif cmd == "notes":
+            admin_states[ADMIN_ID] = {"action": "notes", "target_uid": int(p[1])}
+            d = get_data(int(p[1]))
+            current_notes = d.get('notes', 'Немає')
+            safe_send(ADMIN_ID, f"📝 Поточні:\n{current_notes}\n\nВведіть нові:")
+            bot.answer_callback_query(call.id)
+        
+        # Реферали
+        elif cmd == "refs":
+            tid = int(p[1])
+            d = get_data(tid)
+            
+            ref_link = f"https://t.me/{bot.get_me().username}?start={d.get('referral_code', '')}"
+            
+            text = f"""
+<b>👥 РЕФЕРАЛИ КОРИСТУВАЧА</b>
+
+<b>ID:</b> <code>{tid}</code>
+
+<b>🔗 Код:</b> <code>{d.get('referral_code', '—')}</code>
+<b>📱 Посилання:</b>
+<code>{ref_link}</code>
+
+<b>📊 Статистика:</b>
+└ Запрошено: <code>{len(d.get('referrals', []))}</code>
+"""
+            
+            if d.get('referrals'):
+                text += "\n<b>Список:</b>\n"
+                for ref_uid in d['referrals'][:10]:
+                    ref_d = get_data(ref_uid)
+                    ref_username = ref_d.get('username', f'ID:{ref_uid}')
+                    ref_balance = ref_d.get('total', 0)
+                    text += f"├ {ref_username[:20]} (<code>{ref_balance:.2f}$</code>)\n"
+            
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("🔙 Профіль", callback_data=f"show_{tid}"))
+            
+            bot.edit_message_text(text, ADMIN_ID, call.message.message_id, reply_markup=kb)
+            bot.answer_callback_query(call.id)
+        
+        # Інші адмін дії (блок, повідомлення і т.д. - вже є вище)
+    
+    except Exception as e:
+        print(f"❌ callback: {e}")
+        bot.answer_callback_query(call.id, "❌")
+
+# ============================================
+# ЗАПУСК
+# ============================================
+if __name__ == "__main__":
+    while True:
+        try:
+            print("=" * 60)
+            print("🚀 ЗАПУСК MEV BOT v8.0 FINAL")
+            print("=" * 60)
+            
+            load_data()
+            print(f"📊 {len(users)} користувачів")
+            print(f"🔗 {len(referral_codes)} реф.кодів")
+            print(f"⏰ Сесія: {TRADING_SESSION_HOURS}г")
+            print(f"📈 Ліміт: {DEFAULT_DAILY_LIMIT}% / {DEFAULT_COOLDOWN_HOURS}г")
+            print("✅ Бот готовий!")
+            print("=" * 60)
+            
+            bot.infinity_polling(
+                timeout=60,
+                long_polling_timeout=60,
+                skip_pending=True,
+                none_stop=True
+            )
+            
+        except KeyboardInterrupt:
+            print("\n⏹ Зупинено")
+            save_data()
+            break
+            
+        except Exception as e:
+            print(f"❌ Помилка: {e}")
+            traceback.print_exc()
+            print("🔄 Перезапуск через 5 сек...")
+            save_data()
+            time.sleep(5)
+            continue
+            
+    print("👋 Завершено")
